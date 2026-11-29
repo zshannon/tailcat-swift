@@ -25,6 +25,9 @@ struct WireGuard: Sendable {
     private let presharedKey: Data
     private let staticShared: Data
     private var pending: Initiation?
+    /// The initiation `current` came from, until the peer has used it: a responder that
+    /// took two copies of it answers twice and keeps only the later keypair.
+    private var answered: (initiation: Initiation, responders: Set<UInt32>)?
     private var previous: Session?
     private var current: Session?
     private var next: Session?
@@ -56,6 +59,10 @@ struct WireGuard: Sendable {
         var remoteIndex: UInt32
         var created: Date
         var initiator: Bool
+        /// Whether the peer's first packet on it makes it current: not once our own later
+        /// initiation was answered. The peer may still send on it, as wireguard-go does when
+        /// its initiation crossed ours, but we stay on the newer session.
+        var promotes = true
         var sendCounter: UInt64 = 0
         var replay = ReplayWindow()
     }
@@ -96,10 +103,27 @@ struct WireGuard: Sendable {
 
     var isEstablished: Bool { current != nil }
 
+    /// Each slot's local and remote index, for tracing.
+    var slots: String {
+        func indexes(_ session: Session?) -> String { session.map { "\(Self.hex($0.localIndex))>\(Self.hex($0.remoteIndex))" } ?? "-" }
+        return "previous=\(indexes(previous)) current=\(indexes(current)) next=\(indexes(next)) pending=\(pending.map { Self.hex($0.localIndex) } ?? "-")"
+    }
+
+    /// Established and still able to encrypt: an expired session must be
+    /// replaced by a handshake before anything else is sent.
+    func isUsable(now: Date = Date()) -> Bool {
+        guard let session = current else { return false }
+        return now.timeIntervalSince(session.created) < 180 && session.sendCounter < Self.rejectAfterMessages
+    }
+
     func needsRekey(now: Date = Date()) -> Bool {
         guard let session = current else { return true }
         return session.sendCounter >= (1 << 60) || now.timeIntervalSince(session.created) >= (session.initiator ? 120 : 165)
     }
+
+    #if DEBUG
+    mutating func ageForTesting(by seconds: TimeInterval) { current?.created -= seconds }
+    #endif
 
     mutating func initiate(now: Date = Date()) throws -> Data { try initiateHandshake(now: now) }
 
@@ -127,7 +151,9 @@ struct WireGuard: Sendable {
         let packet = addMACs(body, now: now)
         lastSentTimestamp = timestamp
         pending = Initiation(chain: chain, hash: hash, ephemeral: ephemeral, localIndex: index, created: now)
+        answered = nil
         lastOutbound = Outbound(packet: packet, localIndex: index, created: now)
+        TransportDiagnostics.log("WG initiation sent sender=\(Self.hex(index)) \(slots)")
         return packet
     }
 
@@ -164,6 +190,7 @@ struct WireGuard: Sendable {
         let encrypted = try TailcatCrypto.seal(padded, key: session.sendKey, nonce: Self.nonce(counter))
         session.sendCounter += 1
         current = session
+        TransportDiagnostics.log("WG send current=\(Self.hex(session.localIndex))>\(Self.hex(session.remoteIndex)) counter=\(counter) bytes=\(plaintext.count)")
         return Self.le(UInt32(4)) + Self.le(session.remoteIndex) + Self.le(counter) + encrypted
     }
 
@@ -171,6 +198,17 @@ struct WireGuard: Sendable {
         guard packet.count >= 4 else { return nil }
         let bytes = [UInt8](packet.prefix(4))
         return UInt32(bytes[0]) | UInt32(bytes[1]) << 8 | UInt32(bytes[2]) << 16 | UInt32(bytes[3]) << 24
+    }
+
+    /// A packet's type and indexes, for tracing.
+    static func describe(_ packet: Data) -> String {
+        guard let type = packetType(packet), packet.count >= 8 else { return "type=?" }
+        let first = hex(u32(packet, 4))
+        switch type {
+        case 1: return "type=1 sender=\(first)"
+        case 2 where packet.count >= 12: return "type=2 sender=\(first) receiver=\(hex(u32(packet, 8)))"
+        default: return "type=\(type) receiver=\(first)"
+        }
     }
 
     private mutating func consumeInitiation(_ packet: Data, now: Date) throws -> ReceiveResult {
@@ -204,11 +242,18 @@ struct WireGuard: Sendable {
         lastTimestamp = timestamp
         lastInitiationReceived = now
         lastOutbound = Outbound(packet: response, localIndex: localIndex, created: now)
+        TransportDiagnostics.log("WG initiation received sender=\(Self.hex(remoteIndex)) \(slots)")
         return ReceiveResult(response: response)
     }
 
     private mutating func consumeResponse(_ packet: Data, now: Date) throws -> ReceiveResult {
-        guard let initiation = pending, Self.u32(packet,8) == initiation.localIndex else { throw Error.unexpectedMessage }
+        let responder = Self.u32(packet,4)
+        let initiation: Initiation
+        if let candidate = pending, Self.u32(packet,8) == candidate.localIndex { initiation = candidate }
+        else if let candidate = answered, Self.u32(packet,8) == candidate.initiation.localIndex,
+                !candidate.responders.contains(responder), now.timeIntervalSince(candidate.initiation.created) < 5 {
+            initiation = candidate.initiation
+        } else { throw Error.unexpectedMessage }
         guard now.timeIntervalSince(initiation.created) < 180 else { throw Error.expired }
         let ephemeral = Data(packet[12..<44])
         var hash = Self.hash(initiation.hash, ephemeral)
@@ -219,9 +264,12 @@ struct WireGuard: Sendable {
         hash = Self.hash(hash, keys[1])
         _ = try TailcatCrypto.open(Data(packet[44..<60]), key: keys[2], nonce: Self.zeroNonce, authenticating: hash)
         let transportKeys = Self.kdf(keys[0], Data(), count: 2)
-        previous = current
-        current = Session(sendKey: transportKeys[0], receiveKey: transportKeys[1], localIndex: initiation.localIndex, remoteIndex: Self.u32(packet,4), created: now, initiator: true)
+        // A later answer replaces the session it shares an index with; the responder dropped that one.
+        if pending != nil { previous = current; next?.promotes = false }
+        current = Session(sendKey: transportKeys[0], receiveKey: transportKeys[1], localIndex: initiation.localIndex, remoteIndex: responder, created: now, initiator: true)
+        answered = (initiation, (answered?.responders ?? []).union([responder]))
         pending = nil
+        TransportDiagnostics.log("WG response received sender=\(Self.hex(responder)) receiver=\(Self.hex(initiation.localIndex)) \(slots)")
         // The first transport authenticates the response for the responder and
         // promotes its next keypair even when there is no queued IP packet.
         return ReceiveResult(response: try encrypt(Data(), now: now), handshakeCompleted: true)
@@ -232,7 +280,7 @@ struct WireGuard: Sendable {
         let index = Self.u32(packet,4), counter = Self.u64(packet,8)
         let slot: Int
         var session: Session
-        if let candidate = next, candidate.localIndex == index { session=candidate; slot=2 }
+        if let candidate = next, candidate.localIndex == index { session=candidate; slot=candidate.promotes ? 2 : 3 }
         else if let candidate = current, candidate.localIndex == index { session=candidate; slot=1 }
         else if let candidate = previous, candidate.localIndex == index { session=candidate; slot=0 }
         else { throw Error.unexpectedMessage }
@@ -241,9 +289,12 @@ struct WireGuard: Sendable {
         guard replay.accept(counter) else { throw Error.replay }
         let padded = try TailcatCrypto.open(Data(packet.dropFirst(16)), key: session.receiveKey, nonce: Self.nonce(counter))
         session.replay = replay
+        if slot == 1 || slot == 2 { answered = nil }
         if slot == 2 { previous=current; current=session; next=nil }
+        else if slot == 3 { next=session }
         else if slot == 1 { current=session }
         else { previous=session }
+        TransportDiagnostics.log("WG receive \(["previous", "current", "next", "superseded next"][slot])=\(Self.hex(index)) counter=\(counter) bytes=\(packet.count) \(slots)")
         let plaintext = try Self.unpadIP(padded)
         return ReceiveResult(plaintext: plaintext, handshakeCompleted: slot == 2)
     }
@@ -306,6 +357,7 @@ struct WireGuard: Sendable {
     private static func le<T: FixedWidthInteger>(_ value: T) -> Data {
         Data((0..<MemoryLayout<T>.size).map { UInt8(truncatingIfNeeded: value >> ($0*8)) })
     }
+    private static func hex(_ index: UInt32) -> String { String(index, radix: 16) }
     private static func u32(_ data: Data, _ offset: Int) -> UInt32 {
         (0..<4).reduce(0) { $0 | UInt32(data[offset+$1]) << ($1*8) }
     }
