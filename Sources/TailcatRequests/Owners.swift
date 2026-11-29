@@ -80,6 +80,8 @@ extension Requests {
     /// Owns the supplied TCP listener and accepted requests. The native server remains caller-owned.
     public final class Listener: Sendable {
         public struct Configuration: Sendable {
+            /// Called when the listener stops accepting connections because of an error.
+            public var onAcceptFailure: (@Sendable (any Error) -> Void)? = nil
             public var maxConnections: Int
             public var messaging: Messaging.Configuration
             /// Bounds framing, handler execution, and response delivery; requires iOS 16+ or macOS 13+.
@@ -143,7 +145,10 @@ extension Requests {
                             }
                         }) { await raw.abort() }
                     }
-                } catch { owner?.requestShutdown() }
+                } catch {
+                    if !Task.isCancelled { configuration.onAcceptFailure?(error) }
+                    owner?.requestShutdown()
+                }
             }
         }
         deinit { ownership.requestShutdown() }
