@@ -4,6 +4,65 @@ import Foundation
 #if canImport(Network)
 import Network
 #endif
+
+// Opt-in diagnostics for physical-device route-transition investigations. No
+// plaintext, private keys, or discovery ciphertext is logged.
+enum TransportDiagnostics {
+    static let enabled = ProcessInfo.processInfo.environment["TAILCAT_TRACE"] == "1"
+    static func log(_ message: @autoclosure () -> String) {
+        guard enabled else { return }
+        let text = "TRACE \(ProcessInfo.processInfo.systemUptime) \(message())\n"
+        FileHandle.standardError.write(Data(text.utf8))
+    }
+}
+
+/// Traces a receive queue's depth as it crosses 64, 256 and 512 packets either way,
+/// with how long its oldest packet has waited. Does nothing unless tracing.
+final class QueueGauge: @unchecked Sendable {
+    private static let thresholds = [64, 256, 512]
+    private let name: String
+    private let lock = NSLock()
+    /// When each queued packet arrived, oldest first from `head`.
+    private var arrivals: [TimeInterval] = []
+    private var head = 0
+    private let enabled: Bool
+    private let log: @Sendable (String) -> Void
+    init(_ name: String, enabled: Bool = TransportDiagnostics.enabled,
+         log: @escaping @Sendable (String) -> Void = { TransportDiagnostics.log($0) }) {
+        self.name = name; self.enabled = enabled; self.log = log
+    }
+
+    /// Called before the packet is yielded, so its reader can never take it first.
+    func arrived() {
+        guard enabled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock(); defer { lock.unlock() }
+        arrivals.append(now)
+        if Self.thresholds.contains(arrivals.count - head) { report("up", depth: arrivals.count - head, now: now) }
+    }
+
+    /// The queue was full and lost its oldest packet.
+    func overflowed() {
+        guard enabled else { return }
+        lock.lock(); defer { lock.unlock() }
+        if head < arrivals.count { head += 1 }
+    }
+
+    func departed() {
+        guard enabled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock(); defer { lock.unlock() }
+        guard head < arrivals.count else { return }
+        if Self.thresholds.contains(arrivals.count - head) { report("down", depth: arrivals.count - head - 1, now: now) }
+        head += 1
+        if head >= 1024 { arrivals.removeFirst(head); head = 0 }
+    }
+
+    private func report(_ direction: String, depth: Int, now: TimeInterval) {
+        let waited = Int((now - arrivals[head]) * 1000)
+        log("receive queue \(name) \(direction) depth=\(depth) oldest=\(waited)ms")
+    }
+}
 #if canImport(Darwin)
 import Darwin
 #else
@@ -31,11 +90,16 @@ struct UDPDatagram: Sendable {
 
 /// Bounds unauthenticated work before it can enter the transport actor's mailbox.
 struct UDPIngress: Sendable {
-    static let capacity = 256
+    /// A full receive window, as on the relay: a slower reader must not drop a burst.
+    static let capacity = DERPTransport.receiveCapacity
     static let maximumDatagramSize = 2048 // Tailcat's 1280-byte IP MTU plus WireGuard overhead.
     enum OfferResult: Equatable { case queued, overflow, rejected }
     let packets: AsyncStream<UDPDatagram>
     private let continuation: AsyncStream<UDPDatagram>.Continuation
+    private let overflows = OverflowCount()
+    let gauge = QueueGauge("udp")
+    /// Datagrams dropped because the reader fell `capacity` behind.
+    var dropped: Int { overflows.value }
     init() {
         var output: AsyncStream<UDPDatagram>.Continuation!
         packets = AsyncStream(bufferingPolicy: .bufferingNewest(Self.capacity)) { output = $0 }
@@ -44,15 +108,27 @@ struct UDPIngress: Sendable {
     @discardableResult
     func offer(_ packet: Data, from endpoint: DiscoveryEndpoint) -> OfferResult {
         guard packet.count <= Self.maximumDatagramSize else { return .rejected }
+        gauge.arrived()
         switch continuation.yield(UDPDatagram(payload: packet, source: endpoint)) {
         case .enqueued: return .queued
-        case .dropped: return .overflow
+        case .dropped: overflows.add(); gauge.overflowed(); return .overflow
         case .terminated: return .rejected
         @unknown default: return .rejected
         }
     }
     func finish() { continuation.finish() }
 }
+
+/// Offers arrive on the socket's queue, outside the actor.
+private final class OverflowCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+    func add() { lock.lock(); count += 1; lock.unlock() }
+}
+
+/// The UDP socket can no longer send, whatever the destination.
+struct UDPSocketFailure: Error { let code: Int32 }
 
 /// A single dual-stack socket keeps STUN, discovery and WireGuard on the same NAT mapping.
 final class UDPChannel: @unchecked Sendable {
@@ -63,12 +139,7 @@ final class UDPChannel: @unchecked Sendable {
     private var closed = false // Only accessed on queue.
 
     init(receive: @escaping @Sendable (Data, DiscoveryEndpoint) -> Void) throws {
-        #if canImport(Darwin)
-        let fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
-        #else
-        let fd = socket(AF_INET6, Int32(SOCK_DGRAM.rawValue), Int32(IPPROTO_UDP))
-        #endif
-        guard fd >= 0 else { throw TransportError.connectionFailed("UDP socket: \(errno)") }
+        let fd = try Self.makeSocket()
         descriptor = fd
         var disabled: Int32 = 0
         guard setsockopt(fd, Int32(IPPROTO_IPV6), IPV6_V6ONLY, &disabled, socklen_t(MemoryLayout<Int32>.size)) == 0,
@@ -90,8 +161,14 @@ final class UDPChannel: @unchecked Sendable {
         }
         guard named == 0 else { Self.closeDescriptor(fd); throw TransportError.connectionFailed("UDP port: \(errno)") }
         port = UInt16(bigEndian: address.sin6_port)
+        TransportDiagnostics.log("UDP open port=\(port) flags=\(fcntl(fd, F_GETFL)) nonblock=\(O_NONBLOCK)")
         source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         source.setEventHandler {
+            let batchStart = ProcessInfo.processInfo.systemUptime
+            defer {
+                let elapsed = ProcessInfo.processInfo.systemUptime - batchStart
+                if elapsed > 0.01 { TransportDiagnostics.log("UDP receive batch fd=\(fd) durationMs=\(elapsed * 1000)") }
+            }
             var buffer = [UInt8](repeating: 0, count: 65536)
             for _ in 0..<64 {
                 var remote = sockaddr_storage()
@@ -103,11 +180,32 @@ final class UDPChannel: @unchecked Sendable {
                 }
                 guard count >= 0 else { break }
                 guard let endpoint = Self.endpoint(remote, size: size) else { continue }
+                TransportDiagnostics.log("UDP raw receive fd=\(fd) from=\(endpoint) bytes=\(count)")
                 receive(Data(buffer.prefix(count)), endpoint)
             }
         }
         source.setCancelHandler { Self.closeDescriptor(fd) }
         source.resume()
+    }
+
+    static func makeSocket() throws -> Int32 {
+        #if canImport(Darwin)
+        let fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
+        #else
+        let fd = socket(AF_INET6, Int32(SOCK_DGRAM.rawValue), Int32(IPPROTO_UDP))
+        #endif
+        guard fd >= 0 else { throw TransportError.connectionFailed("UDP socket: \(errno)") }
+        #if canImport(Darwin)
+        // iOS can invalidate UDP sockets while the app is suspended. A write
+        // after resume must throw EPIPE, not terminate the process with SIGPIPE.
+        var enabled: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            let error = errno
+            closeDescriptor(fd)
+            throw TransportError.connectionFailed("UDP suppress SIGPIPE: \(error)")
+        }
+        #endif
+        return fd
     }
 
     deinit { source.cancel() }
@@ -172,8 +270,13 @@ final class UDPChannel: @unchecked Sendable {
     func send(_ packet: Data, to endpoint: DiscoveryEndpoint) async throws {
         let wire = try endpoint.wireBytes()
         guard packet.count <= 65507 else { throw TransportError.oversizedPacket }
+        let queued = ProcessInfo.processInfo.systemUptime
+        let isDiscovery = Discovery.isPacket(packet)
+        if isDiscovery { TransportDiagnostics.log("UDP enqueue port=\(port) to=\(endpoint) bytes=\(packet.count)") }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async { [self] in
+                let executing = ProcessInfo.processInfo.systemUptime
+                if isDiscovery || executing - queued > 0.01 { TransportDiagnostics.log("UDP execute port=\(port) to=\(endpoint) queuedMs=\((executing - queued) * 1000)") }
                 guard !closed else { continuation.resume(throwing: TransportError.closed); return }
                 var address = sockaddr_in6()
                 address.sin6_family = sa_family_t(AF_INET6)
@@ -189,13 +292,21 @@ final class UDPChannel: @unchecked Sendable {
                         }
                     }
                 }
+                let error = errno
+                let finished = ProcessInfo.processInfo.systemUptime
+                if isDiscovery || finished - executing > 0.01 { TransportDiagnostics.log("UDP complete port=\(port) to=\(endpoint) syscallMs=\((finished - executing) * 1000) count=\(count)") }
                 if count == packet.count { continuation.resume() }
-                else { continuation.resume(throwing: TransportError.connectionFailed("UDP send: \(errno)")) }
+                else if Self.socketFailures.contains(error) { continuation.resume(throwing: UDPSocketFailure(code: error)) }
+                else { continuation.resume(throwing: TransportError.connectionFailed("UDP send: \(error)")) }
             }
         }
     }
 
     func close() { queue.async { [self] in closed = true; source.cancel() } }
+
+    /// Errors of the socket itself, as when iOS reclaims the sockets of a
+    /// suspended app, rather than of a route: only these replace the socket.
+    static let socketFailures: Set<Int32> = [EPIPE, EBADF, ENOTCONN, ENOTSOCK]
 
     func interfaceEndpoints() -> [DiscoveryEndpoint] {
         var list: UnsafeMutablePointer<ifaddrs>?
@@ -221,30 +332,85 @@ final class UDPChannel: @unchecked Sendable {
     }
 }
 
+/// Blocking OS discovery runs outside the transport actor. Internal injection keeps
+/// startup and stale-completion tests deterministic without changing the public API.
+struct DirectDiscovery: Sendable {
+    var open: @Sendable (@escaping @Sendable (Data, DiscoveryEndpoint) -> Void) async throws -> UDPChannel = { receive in
+        try await Task.detached { try UDPChannel(receive: receive) }.value
+    }
+    var interfaces: @Sendable (UDPChannel) async -> [DiscoveryEndpoint] = { channel in
+        await Task.detached { channel.interfaceEndpoints() }.value
+    }
+    var resolve: @Sendable (String, UInt16) async throws -> [DiscoveryEndpoint] = { host, port in
+        try await UDPChannel.resolve(host: host, port: port)
+    }
+}
+
 /// Routes encrypted WireGuard datagrams over verified UDP paths, with DERP fallback.
 public actor NetworkTransport {
     public nonisolated let packets: AsyncThrowingStream<TransportPacket, Error>
+    nonisolated let receiveGauge = QueueGauge("engine")
     private let continuation: AsyncThrowingStream<TransportPacket, Error>.Continuation
+    private var dropped = 0
+    /// Dropped by UDP ingresses already replaced.
+    private var retiredIngressDrops = 0
+    /// Received packets dropped because the engine or this actor fell `DERPTransport.receiveCapacity` behind.
+    public var receiveDrops: Int { get async { await relay.receiveDrops + dropped + retiredIngressDrops + (udpIngress?.dropped ?? 0) } }
     private let privateKey: Data
+    private var nodePublicKey: Data?
     private let discoPrivateKey: Data
+    private let discoKeys = DiscoveryKeyCache()
     private let relay: DERPTransport
+    /// The relay connection up again after a failure (`DERPTransport.recoveries`).
+    nonisolated var relayRecoveries: AsyncStream<Void> { relay.recoveries }
+    /// Peers whose authenticated invitation moved every advertised port: a new socket, as
+    /// when the peer restarted, and so none of the sessions it had.
+    nonisolated let restartedPeers: AsyncStream<Data>
+    private let restartedPeer: AsyncStream<Data>.Continuation
     private let relayNodes: [DERPNode]
+    private let relayFirst: Bool
+    private let discovery: DirectDiscovery
+    private let deferDirectUntilAuthenticated: Bool
+    private var networkGeneration = UUID()
+    private var discoveryTask: Task<Void, Never>?
+    private var discoveryID = UUID()
+    private var resetTask: Task<Void, Never>?
+    private var pendingNetworkChange = false
+    private var probeTasks = [Data: Task<Void, Never>]()
+    private var pendingProbes = Set<Data>()
+    private var invitationTasks = [Data: Task<Void, Never>]()
+    private var relayMarkerProvider: (@Sendable (Data) async throws -> Data?)?
+    private struct RelayMarker {
+        let id = UUID()
+        var task: Task<Void, Error>?
+    }
+    private var relayMarkers = [Data: RelayMarker]()
+    private var interfaceEndpoints = [DiscoveryEndpoint]()
     private var udp: UDPChannel?
     private var udpIngress: UDPIngress?
     private var udpReader: Task<Void, Never>?
     private var relayReader: Task<Void, Never>?
     private var maintenance: Task<Void, Never>?
     private var starting: Task<Void, Error>?
+    private var directCheck: Task<Void, Never>?
+    private var lastRebind = Date.distantPast
     private var started = false
     private var closed = false
     private struct Peer {
         var discoKey: Data
         var endpoints: Set<DiscoveryEndpoint>
+        var invitedEndpoints = Set<DiscoveryEndpoint>()
+        var authenticatedCounters = [Data: UInt64]()
+        var receiverOrder = [Data]()
+        var directAllowed = true
         var direct: DiscoveryEndpoint?
         var verified = Date.distantPast
         var lastProbe = Date.distantPast
         var lastCall = Date.distantPast
         var lastInvitation = Date.distantPast
+        /// The last WireGuard packet carrying application bytes, either way.
+        /// Keepalives, handshakes and discovery don't count.
+        var lastActivity = Date.distantPast
         var generation = UUID()
         // Receive bindings are independent of our preferred outbound path.
         var inbound = [DiscoveryEndpoint: Date]()
@@ -253,6 +419,7 @@ public actor NetworkTransport {
         let peer: Data
         let endpoint: DiscoveryEndpoint
         let sent: Date
+        let generation: UUID
     }
     private var peers = [Data: Peer]()
     private var probes = [Data: Probe]()
@@ -266,16 +433,25 @@ public actor NetworkTransport {
     private var pathSignature: String?
     #endif
 
-    public init(privateKey: Data, discoPrivateKey: Data, relayNode: DERPNode) {
-        self.init(privateKey: privateKey, discoPrivateKey: discoPrivateKey, relayNodes: [relayNode])
+    public init(privateKey: Data, discoPrivateKey: Data, relayNode: DERPNode, relayFirst: Bool = false) {
+        self.init(privateKey: privateKey, discoPrivateKey: discoPrivateKey, relayNodes: [relayNode], relayFirst: relayFirst)
     }
 
-    public init(privateKey: Data, discoPrivateKey: Data, relayNodes: [DERPNode]) {
+    public init(privateKey: Data, discoPrivateKey: Data, relayNodes: [DERPNode], relayFirst: Bool = false) {
+        self.init(privateKey: privateKey, discoPrivateKey: discoPrivateKey, relayNodes: relayNodes, relayFirst: relayFirst, discovery: DirectDiscovery())
+    }
+
+    private let startupTrace: StartupTrace?
+    init(privateKey: Data, discoPrivateKey: Data, relayNodes: [DERPNode], relayFirst: Bool, discovery: DirectDiscovery, deferDirectUntilAuthenticated: Bool = false, startupTrace: StartupTrace? = nil) {
         self.privateKey = privateKey; self.discoPrivateKey = discoPrivateKey; self.relayNodes = relayNodes
-        relay = DERPTransport(nodes: relayNodes, privateKey: privateKey)
+        self.relayFirst = relayFirst; self.discovery = discovery
+        self.deferDirectUntilAuthenticated = deferDirectUntilAuthenticated
+        self.startupTrace = startupTrace
+        relay = DERPTransport(nodes: relayNodes, privateKey: privateKey, startupTrace: startupTrace)
         var output: AsyncThrowingStream<TransportPacket, Error>.Continuation!
-        packets = AsyncThrowingStream(bufferingPolicy: .bufferingNewest(256)) { output = $0 }
+        packets = AsyncThrowingStream(bufferingPolicy: .bufferingNewest(DERPTransport.receiveCapacity)) { output = $0 }
         continuation = output
+        (restartedPeers, restartedPeer) = AsyncStream.makeStream(of: Data.self, bufferingPolicy: .bufferingNewest(8))
     }
 
     public func start() async throws {
@@ -297,41 +473,99 @@ public actor NetworkTransport {
     private func begin() async throws {
         try Task.checkCancellation()
         _ = try NaClBox.publicKey(for: discoPrivateKey)
+        nodePublicKey = try NaClBox.publicKey(for: privateKey)
         do {
-            let ingress = UDPIngress()
-            udpIngress = ingress
-            udp = try UDPChannel { packet, endpoint in
-                ingress.offer(packet, from: endpoint)
-            }
-            udpReader = Task { [weak self] in
-                for await datagram in ingress.packets {
-                    guard !Task.isCancelled else { break }
-                    await self?.receiveUDP(datagram.payload, from: datagram.source)
-                }
-            }
+            if !relayFirst { try await prepareUDP(generation: networkGeneration) }
             try await relay.connect()
             try Task.checkCancellation()
             guard !closed else { throw TransportError.closed }
             started = true
+            TransportDiagnostics.log("ready relayFirst=\(relayFirst) udp=\(udp?.port ?? 0)")
             relayReader = Task { [weak self, relay] in
                 do {
-                    for try await packet in relay.packets { await self?.receiveRelay(packet) }
+                    for try await packet in relay.packets { relay.receiveGauge.departed(); await self?.receiveRelay(packet) }
                 } catch { await self?.relayEnded(error) }
             }
             #if canImport(Network)
             monitorNetworkPath()
             #endif
             maintenance = Task { [weak self] in
-                await self?.discoverSTUNServers()
                 while !Task.isCancelled {
-                    await self?.maintain()
-                    do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { break }
+                    guard let delay = await self?.maintain() else { break }
+                    do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { break }
                 }
             }
+            scheduleDiscovery()
+            if pendingNetworkChange {
+                pendingNetworkChange = false
+                resetNetwork()
+            }
         } catch {
-            udpIngress?.finish(); udpIngress = nil; udpReader?.cancel(); udpReader = nil
+            retireUDPIngress(); udpReader?.cancel(); udpReader = nil
             udp?.close(); udp = nil; throw error
         }
+    }
+
+    private func prepareUDP(generation: UUID) async throws {
+        guard !closed, !Task.isCancelled, networkGeneration == generation else { throw TransportError.closed }
+        guard udp == nil else { return }
+        let ingress = UDPIngress()
+        let channel = try await discovery.open { packet, endpoint in
+            let result = ingress.offer(packet, from: endpoint)
+            if result != .queued { TransportDiagnostics.log("UDP ingress \(result) from=\(endpoint) bytes=\(packet.count)") }
+        }
+        guard !closed, !Task.isCancelled, networkGeneration == generation else {
+            ingress.finish(); channel.close(); throw TransportError.closed
+        }
+        udp = channel; udpIngress = ingress
+        startupTrace?.record("udpBound", detail: String(channel.port))
+        udpReader = Task { [weak self] in
+            for await datagram in ingress.packets {
+                ingress.gauge.departed()
+                guard !Task.isCancelled else { break }
+                await self?.receiveUDP(datagram.payload, from: datagram.source, generation: generation)
+            }
+        }
+        let endpoints = await discovery.interfaces(channel)
+        guard !closed, !Task.isCancelled, networkGeneration == generation else { throw TransportError.closed }
+        interfaceEndpoints = endpoints
+        startupTrace?.record("interfacesEnumerated")
+    }
+
+    private func scheduleDiscovery() {
+        guard started, !closed, discoveryTask == nil else { return }
+        let generation = networkGeneration, id = UUID()
+        discoveryID = id
+        discoveryTask = Task { [weak self] in
+            await self?.discover(generation: generation, id: id)
+        }
+    }
+
+    private func discover(generation: UUID, id: UUID) async {
+        defer {
+            if discoveryID == id {
+                discoveryTask = nil
+                // A blocking OS lookup cannot always be cancelled. Keep just one
+                // worker and start the new generation when the old one releases it.
+                if generation != networkGeneration, resetTask == nil { scheduleDiscovery() }
+            }
+        }
+        let previousEndpoints = interfaceEndpoints
+        do { try await prepareUDP(generation: generation) } catch { return }
+        guard !closed, !Task.isCancelled, networkGeneration == generation else { return }
+        if let udp {
+            let endpoints = await discovery.interfaces(udp)
+            guard !closed, !Task.isCancelled, networkGeneration == generation else { return }
+            interfaceEndpoints = endpoints
+        }
+        for key in peers.keys {
+            if interfaceEndpoints != previousEndpoints { peers[key]?.lastCall = .distantPast }
+            scheduleProbe(key); scheduleInvitation(key)
+        }
+        await discoverSTUNServers()
+        guard !closed, !Task.isCancelled, networkGeneration == generation else { return }
+        lastSTUN = .distantPast
+        await maintain()
     }
 
     private func discoverSTUNServers() async {
@@ -341,11 +575,11 @@ public actor NetworkTransport {
             guard !closed, !Task.isCancelled, stunDiscoveryGeneration == generation else { return }
             let port = UInt16(exactly: node.stunPort > 0 ? node.stunPort : 3478) ?? 3478
             let host = !node.ipv4.isEmpty && node.ipv4 != "none" ? node.ipv4 : node.hostName
-            let ipv4 = (try? await UDPChannel.resolve(host: host, port: port)) ?? []
+            let ipv4 = (try? await discovery.resolve(host, port)) ?? []
             guard !closed, !Task.isCancelled, stunDiscoveryGeneration == generation else { return }
             discovered.formUnion(ipv4)
             if !node.ipv6.isEmpty, node.ipv6 != "none" {
-                let ipv6 = (try? await UDPChannel.resolve(host: node.ipv6, port: port)) ?? []
+                let ipv6 = (try? await discovery.resolve(node.ipv6, port)) ?? []
                 guard !closed, !Task.isCancelled, stunDiscoveryGeneration == generation else { return }
                 discovered.formUnion(ipv6)
             }
@@ -372,14 +606,13 @@ public actor NetworkTransport {
         let previous = pathSignature
         pathSignature = signature
         guard let previous, previous != signature else { return }
-        resetDirectPaths()
-        await discoverSTUNServers()
-        guard !closed, pathSignature == signature else { return }
-        await maintain()
+        TransportDiagnostics.log("OS path changed old=\(previous) new=\(signature)")
+        wake()
     }
     #endif
 
     public func configurePeer(nodeKey: Data, discoKey: Data, endpoints: [String] = []) async throws {
+        guard !closed else { throw TransportError.closed }
         guard nodeKey.count == 32, discoKey.count == 32,
               nodeKey.contains(where: { $0 != 0 }), discoKey.contains(where: { $0 != 0 }) else { throw TransportError.invalidKey }
         // A discovery key belongs to exactly one configured WireGuard identity.
@@ -390,11 +623,19 @@ public actor NetworkTransport {
             peer.endpoints.formUnion(addresses)
             guard peer.endpoints.count <= 128 else { throw TransportError.oversizedPacket }
             peers[nodeKey] = peer
-        } else { peers[nodeKey] = Peer(discoKey: discoKey, endpoints: addresses) }
-        if started { await probe(nodeKey); await callMeMaybe(nodeKey) }
+        } else {
+            removePeer(nodeKey)
+            peers[nodeKey] = Peer(discoKey: discoKey, endpoints: addresses, directAllowed: !deferDirectUntilAuthenticated)
+        }
+        if started { scheduleProbe(nodeKey); scheduleInvitation(nodeKey) }
     }
 
     public func removePeer(_ nodeKey: Data) {
+        if let discoKey = peers[nodeKey]?.discoKey { discoKeys.remove(discoKey) }
+        relayMarkers.removeValue(forKey: nodeKey)?.task?.cancel()
+        pendingProbes.remove(nodeKey)
+        probeTasks.removeValue(forKey: nodeKey)?.cancel()
+        invitationTasks.removeValue(forKey: nodeKey)?.cancel()
         peers[nodeKey] = nil
         probes = probes.filter { $0.value.peer != nodeKey }
     }
@@ -402,49 +643,320 @@ public actor NetworkTransport {
     public func removePeer(nodeKey: Data) { removePeer(nodeKey) }
 
     public func path(to nodeKey: Data) -> ConnectionPath {
-        guard let peer = peers[nodeKey], let endpoint = peer.direct, udp != nil,
+        guard !closed, let peer = peers[nodeKey], peer.directAllowed, let endpoint = peer.direct, udp != nil,
               Date().timeIntervalSince(peer.verified) < 30 else { return .relay }
         return .direct(endpoint: endpoint.description)
     }
 
+    /// The engine calls this only after completing the initial encrypted handshake.
+    func allowDirect(to nodeKey: Data) {
+        guard !closed, peers[nodeKey]?.directAllowed == false else { return }
+        peers[nodeKey]?.directAllowed = true
+        startupTrace?.record("directAuthenticationGateOpened")
+        scheduleProbe(nodeKey); scheduleInvitation(nodeKey)
+    }
+
+    func setRelayMarkerProvider(_ provider: @escaping @Sendable (Data) async throws -> Data?) {
+        relayMarkerProvider = provider
+    }
+
+    /// Called only after WireGuard authentication. Only a fresh relayed empty
+    /// transport packet from an established peer withdraws its old route.
+    func observeAuthenticatedTransport(from nodeKey: Data, viaRelay: Bool, receiver: Data,
+                                       counter: UInt64, allowFallback: Bool) {
+        guard !closed, viaRelay, allowFallback, var peer = peers[nodeKey] else { return }
+        if let previous = peer.authenticatedCounters[receiver], counter <= previous { return }
+        if peer.authenticatedCounters[receiver] == nil {
+            peer.receiverOrder.append(receiver)
+            if peer.receiverOrder.count > 3 {
+                let retired = peer.receiverOrder.removeFirst()
+                peer.authenticatedCounters[retired] = nil
+            }
+        }
+        peer.authenticatedCounters[receiver] = counter
+        let newestReceiver = peer.receiverOrder.last == receiver
+        peers[nodeKey] = peer
+        guard newestReceiver else { return }
+        // A pre-reset challenge must also be retired when no direct route has
+        // won yet; its delayed Pong cannot restore the peer's abandoned socket.
+        invalidateDirectPath(to: nodeKey)
+        TransportDiagnostics.log("authenticated relay reset marker; fallback and revalidate")
+        // A probe just before the marker was cancelled with the route: one goes now, without
+        // waiting out the spacing, and one more after it in case this one is lost too.
+        peers[nodeKey]?.lastProbe = .distantPast
+        scheduleProbe(nodeKey, force: true); scheduleProbe(nodeKey, force: true); scheduleInvitation(nodeKey)
+    }
+
+    #if DEBUG
+    /// As if suspended for `seconds`: direct routes, probes and activity are that much older.
+    func ageDirectForTesting(by seconds: TimeInterval) {
+        for key in Array(peers.keys) {
+            peers[key]?.verified -= seconds; peers[key]?.lastProbe -= seconds
+            peers[key]?.lastCall -= seconds; peers[key]?.lastInvitation -= seconds; peers[key]?.lastActivity -= seconds
+        }
+    }
+    #endif
+
     /// Invalidates a failed path immediately; discovery can establish a fresh path later.
     func invalidateDirectPath(to nodeKey: Data) {
         peers[nodeKey]?.direct = nil
+        invalidateProbes(to: nodeKey)
+    }
+
+    private func invalidateProbes(to nodeKey: Data) {
+        pendingProbes.remove(nodeKey)
         peers[nodeKey]?.generation = UUID()
         probes = probes.filter { $0.value.peer != nodeKey }
+        probeTasks.removeValue(forKey: nodeKey)?.cancel()
+        invitationTasks.removeValue(forKey: nodeKey)?.cancel()
     }
 
     /// Call after a network change to discard paths tied to the previous NAT mapping.
     public func resetDirectPaths() {
+        guard !closed else { return }
+        for task in probeTasks.values { task.cancel() }; probeTasks.removeAll()
+        pendingProbes.removeAll()
+        for task in invitationTasks.values { task.cancel() }; invitationTasks.removeAll()
         for key in peers.keys {
             peers[key]?.direct = nil; peers[key]?.lastProbe = .distantPast; peers[key]?.generation = UUID()
             peers[key]?.lastCall = .distantPast; peers[key]?.lastInvitation = .distantPast
             peers[key]?.inbound.removeAll()
+            peers[key]?.endpoints.removeAll()
+            peers[key]?.invitedEndpoints.removeAll()
         }
         probes.removeAll(); stun.removeAll(); observed.removeAll(); lastSTUN = .distantPast
+    }
+
+    /// Coalesced background discovery; keeps the selected route and encrypted session intact.
+    public func retryDirect(to nodeKey: Data? = nil) {
+        guard started, !closed else { return }
+        scheduleDiscovery()
+        for key in nodeKey.map({ [$0] }) ?? Array(peers.keys) {
+            // Forced, so that a probe sent less than a second ago delays this one rather than drops it.
+            scheduleProbe(key, force: true); scheduleInvitation(key)
+        }
+    }
+
+    /// After a suspension or a network change. Neither means the old
+    /// connections broke, so each is checked and only what doesn't answer
+    /// within `deadline` seconds is replaced: DERP is pinged and reconnected
+    /// only if silent, every candidate is probed and the selected direct
+    /// route is dropped only if its own Pong doesn't come back, and addresses
+    /// are advertised again. The socket and sessions stay.
+    public func wake(within deadline: TimeInterval = 2) {
+        guard started, !closed, resetTask == nil else { return }
+        TransportDiagnostics.log("wake udp=\(udp?.port ?? 0)")
+        let since = Date()
+        scheduleDiscovery()
+        for key in peers.keys {
+            peers[key]?.lastCall = .distantPast
+            scheduleProbe(key, force: true); scheduleInvitation(key)
+            // Over the relay at once, not after the direct check: a server restarted meanwhile answers it.
+            requestRelayMarker(to: key); Task { [weak self] in try? await self?.sendPendingRelayMarker(to: key) }
+        }
+        directCheck?.cancel()
+        directCheck = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(deadline * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.checkDirect(since: since)
+        }
+        Task { [relay] in await relay.check(within: deadline) }
+    }
+
+    /// A network change is checked, not assumed to have broken anything; see `wake`.
+    public func notifyNetworkChanged() { wake() }
+
+    private func checkDirect(since: Date) {
+        guard !closed else { return }
+        for (key, peer) in peers where peer.direct != nil && peer.verified < since {
+            TransportDiagnostics.log("direct route silent through a check; fallback relay old=\(peer.direct?.description ?? "")")
+            invalidateDirectPath(to: key)
+            requestRelayMarker(to: key)
+            Task { [weak self] in try? await self?.sendPendingRelayMarker(to: key) }
+            scheduleProbe(key, force: true)
+        }
+    }
+
+    /// The socket itself failed: only it is replaced, on a new port. Remote
+    /// candidates, the relay and sessions stay.
+    private func socketFailed(_ error: Error, on channel: UDPChannel) {
+        guard error is UDPSocketFailure, !closed, started, udp === channel, resetTask == nil,
+              Date().timeIntervalSince(lastRebind) >= 5 else { return }
+        TransportDiagnostics.log("UDP socket failed port=\(channel.port) error=\(error); rebinding")
+        lastRebind = Date()
+        networkGeneration = UUID()
+        for key in peers.keys {
+            if peers[key]?.direct != nil {
+                requestRelayMarker(to: key)
+                Task { [weak self] in try? await self?.sendPendingRelayMarker(to: key) }
+            }
+            invalidateDirectPath(to: key)
+            peers[key]?.lastCall = .distantPast
+        }
+        discoveryTask?.cancel()
+        retireUDPIngress(); udpReader?.cancel(); udpReader = nil
+        udp?.close(); udp = nil
+        scheduleDiscovery()
+    }
+
+    /// Forced reset: old candidates go, UDP rebinds and DERP reconnects.
+    /// Only for sockets known unusable; a network change is `wake`.
+    public func resetNetwork() {
+        TransportDiagnostics.log("resetNetwork started=\(started) pending=\(resetTask != nil) udp=\(udp?.port ?? 0)")
+        guard !closed else { return }
+        guard started, resetTask == nil else {
+            pendingNetworkChange = true
+            return
+        }
+        networkGeneration = UUID(); stunDiscoveryGeneration = UUID()
+        for key in peers.keys { requestRelayMarker(to: key) }
+        discoveryTask?.cancel()
+        resetDirectPaths()
+        retireUDPIngress(); udpReader?.cancel(); udpReader = nil
+        udp?.close(); udp = nil; interfaceEndpoints.removeAll(); stunServers.removeAll()
+        let generation = networkGeneration
+        resetTask = Task { [weak self, relay] in
+            await relay.reconnectNow()
+            await self?.finishNetworkReset(generation: generation)
+        }
+    }
+
+    private func finishNetworkReset(generation: UUID) {
+        guard !closed, networkGeneration == generation else { return }
+        resetTask = nil
+        if pendingNetworkChange {
+            pendingNetworkChange = false
+            resetNetwork()
+        } else {
+            scheduleDiscovery()
+            for key in relayMarkers.keys {
+                Task { [weak self] in try? await self?.sendPendingRelayMarker(to: key) }
+            }
+        }
+    }
+
+    private func requestRelayMarker(to key: Data) {
+        relayMarkers[key]?.task?.cancel()
+        relayMarkers[key] = RelayMarker()
+    }
+
+    private func markerIsCurrent(_ id: UUID, to key: Data) -> Bool {
+        !closed && peers[key] != nil && relayMarkers[key]?.id == id
+    }
+
+    /// Every outgoing frame joins the same per-peer barrier. The provider only
+    /// encrypts a keepalive; it never calls back into network.send.
+    private func sendPendingRelayMarker(to key: Data) async throws {
+        while let marker = relayMarkers[key] {
+            while let resetTask {
+                await resetTask.value
+                try Task.checkCancellation()
+            }
+            guard !closed else { throw TransportError.closed }
+            guard relayMarkers[key]?.id == marker.id else { continue }
+            guard let provider = relayMarkerProvider else { relayMarkers[key] = nil; return }
+            let task: Task<Void, Error>
+            if let existing = relayMarkers[key]?.task { task = existing }
+            else {
+                task = Task { [weak self, relay] in
+                    guard let packet = try await provider(key) else { return }
+                    try Task.checkCancellation()
+                    guard await self?.markerIsCurrent(marker.id, to: key) == true else { throw CancellationError() }
+                    TransportDiagnostics.log("send authenticated relay reset marker")
+                    try await relay.send(to: key, packet: packet)
+                }
+                relayMarkers[key]?.task = task
+            }
+            do { try await task.value }
+            catch {
+                if relayMarkers[key]?.id != marker.id { continue }
+                relayMarkers[key]?.task = nil
+                throw error
+            }
+            if relayMarkers[key]?.id == marker.id { relayMarkers[key] = nil }
+        }
+        guard !closed else { throw TransportError.closed }
     }
 
     public func send(to nodeKey: Data, packet: Data) async throws {
         guard !closed else { throw TransportError.closed }
         guard nodeKey.count == 32 else { throw TransportError.invalidKey }
         if !started { try await start() }
+        // Network invalidation is immediate, but DERP lives on a separate actor.
+        // Do not hand a new packet to its old connection before reset reaches it.
+        while let resetTask {
+            await resetTask.value
+            try Task.checkCancellation()
+            guard !closed else { throw TransportError.closed }
+        }
+        try await sendPendingRelayMarker(to: nodeKey)
         if packet.starts(with: Data("meow".utf8)) {
             try await relay.send(to: nodeKey, packet: packet)
             return
         }
-        if packet.count <= UDPIngress.maximumDatagramSize, let peer = peers[nodeKey], let direct = peer.direct,
-           Date().timeIntervalSince(peer.verified) < 30, let udp {
-            do { try await udp.send(packet, to: direct); return }
-            catch { invalidateDirectPath(to: nodeKey) }
+        let carries = Self.carriesData(packet)
+        if carries { peers[nodeKey]?.lastActivity = Date() }
+        if packet.count <= UDPIngress.maximumDatagramSize, let peer = peers[nodeKey], peer.directAllowed, let direct = peer.direct,
+           Date().timeIntervalSince(peer.verified) < Self.directLifetime, let udp {
+            TransportDiagnostics.log("send direct udp=\(udp.port) to=\(direct) bytes=\(packet.count) type=\(WireGuard.packetType(packet) ?? 0)")
+            do {
+                try await udp.send(packet, to: direct)
+                // Renew the route in use while it carries data, in the same burst
+                // of radio activity, rather than probing every route on a timer.
+                if carries, Date().timeIntervalSince(peer.verified) >= Self.renewAfter,
+                   Date().timeIntervalSince(peer.lastProbe) >= 5 { scheduleProbe(nodeKey, only: direct) }
+                return
+            }
+            catch {
+                if peers[nodeKey]?.generation == peer.generation {
+                    invalidateDirectPath(to: nodeKey)
+                    requestRelayMarker(to: nodeKey)
+                }
+                socketFailed(error, on: udp)
+            }
         }
+        if let peer = peers[nodeKey], peer.direct != nil, Date().timeIntervalSince(peer.verified) >= Self.directLifetime {
+            invalidateDirectPath(to: nodeKey)
+            requestRelayMarker(to: nodeKey)
+            // The probes it cancelled were what would renew the route: one goes again now,
+            // and one more after the spacing in case it is lost as well.
+            peers[nodeKey]?.lastProbe = .distantPast
+            scheduleProbe(nodeKey, force: true); scheduleProbe(nodeKey, force: true)
+        }
+        try await sendPendingRelayMarker(to: nodeKey)
+        TransportDiagnostics.log("send relay udp=\(udp?.port ?? 0) bytes=\(packet.count) type=\(WireGuard.packetType(packet) ?? 0)")
         try await relay.send(to: nodeKey, packet: packet)
-        if let peer = peers[nodeKey], Date().timeIntervalSince(peer.lastProbe) >= 5 {
-            await probe(nodeKey); await callMeMaybe(nodeKey)
+        // Only data looks for a direct route: an idle keepalive or rekey over
+        // the relay leaves the radio alone after it.
+        if carries, let peer = peers[nodeKey], Date().timeIntervalSince(peer.lastProbe) >= 5 {
+            scheduleProbe(nodeKey); scheduleInvitation(nodeKey)
         }
     }
 
+    /// How long a Pong keeps a direct route usable.
+    static let directLifetime: TimeInterval = 30
+    /// A route in use is renewed once its last Pong is this old.
+    static let renewAfter: TimeInterval = 20
+    /// A peer with no data either way for this long is idle: nothing is
+    /// probed, invited or STUNned for it until data moves again.
+    static let idleAfter: TimeInterval = 30
+
+    /// A WireGuard transport packet with encrypted bytes in it: not a
+    /// handshake, and not the 32-byte empty keepalive.
+    static func carriesData(_ packet: Data) -> Bool {
+        WireGuard.packetType(packet) == 4 && packet.count > 32
+    }
+
+    private func active(_ peer: Peer, now: Date) -> Bool {
+        now.timeIntervalSince(peer.lastActivity) < Self.idleAfter
+    }
+
+    private func directVerified(_ peer: Peer, now: Date) -> Bool {
+        peer.direct != nil && now.timeIntervalSince(peer.verified) < Self.directLifetime
+    }
+
     public func localEndpoints() -> [String] {
-        var endpoints = Set(udp?.interfaceEndpoints() ?? [])
+        var endpoints = Set(interfaceEndpoints)
         for (endpoint, date) in observed where Date().timeIntervalSince(date) < 120 { endpoints.insert(endpoint) }
         return endpoints.map(\.description).sorted()
     }
@@ -452,45 +964,84 @@ public actor NetworkTransport {
     public func close() async {
         guard !closed else { return }
         closed = true; started = false
-        starting?.cancel(); relayReader?.cancel(); maintenance?.cancel()
-        udpIngress?.finish(); udpIngress = nil; udpReader?.cancel(); udpReader = nil
+        starting?.cancel(); relayReader?.cancel(); maintenance?.cancel(); directCheck?.cancel()
+        discoveryTask?.cancel(); discoveryTask = nil; resetTask?.cancel(); resetTask = nil
+        networkGeneration = UUID(); stunDiscoveryGeneration = UUID()
+        for task in probeTasks.values { task.cancel() }; probeTasks.removeAll()
+        pendingProbes.removeAll()
+        for marker in relayMarkers.values { marker.task?.cancel() }; relayMarkers.removeAll()
+        for task in invitationTasks.values { task.cancel() }; invitationTasks.removeAll()
+        retireUDPIngress(); udpReader?.cancel(); udpReader = nil
         #if canImport(Network)
         pathMonitor?.cancel(); pathMonitor = nil
         #endif
-        udp?.close(); udp = nil
+        udp?.close(); udp = nil; peers.removeAll(); discoKeys.removeAll(); probes.removeAll(); interfaceEndpoints.removeAll()
         await relay.close(); continuation.finish()
     }
 
     private func relayEnded(_ error: Error) { if !closed { continuation.finish(throwing: error) } }
 
     private func receiveRelay(_ packet: DERPPacket) async {
+        guard !closed else { return }
         if Discovery.isPacket(packet.payload) {
             await receiveDiscovery(packet.payload, endpoint: nil, relaySource: packet.source)
         } else {
-            continuation.yield(TransportPacket(source: packet.source, payload: packet.payload, viaRelay: true))
+            TransportDiagnostics.log("receive relay udp=\(udp?.port ?? 0) bytes=\(packet.payload.count) type=\(WireGuard.packetType(packet.payload) ?? 0)")
+            if Self.carriesData(packet.payload) { peers[packet.source]?.lastActivity = Date() }
+            deliver(TransportPacket(source: packet.source, payload: packet.payload, viaRelay: true))
         }
     }
 
-    private func receiveUDP(_ packet: Data, from endpoint: DiscoveryEndpoint) async {
-        guard !closed else { return }
+    private func retireUDPIngress() {
+        retiredIngressDrops += udpIngress?.dropped ?? 0
+        udpIngress?.finish(); udpIngress = nil
+    }
+
+    private func deliver(_ packet: TransportPacket) {
+        receiveGauge.arrived()
+        if case .dropped = continuation.yield(packet) {
+            receiveGauge.overflowed()
+            dropped += 1
+            TransportDiagnostics.log("receive queue full; dropped relay=\(packet.viaRelay) total=\(dropped)")
+        }
+    }
+
+    private func receiveUDP(_ packet: Data, from endpoint: DiscoveryEndpoint, generation: UUID) async {
+        guard !closed, networkGeneration == generation else {
+            TransportDiagnostics.log("UDP stale generation from=\(endpoint) bytes=\(packet.count)")
+            return
+        }
         if packet.count >= 20, packet.prefix(2) == Data([1,1]),
            packet.dropFirst(4).prefix(4) == Data([0x21,0x12,0xa4,0x42]) {
             let transaction = Data(packet.dropFirst(8).prefix(12))
             guard let pending = stun[transaction], pending.endpoint == endpoint,
                   Date().timeIntervalSince(pending.sent) < 10,
                   let mapped = try? STUN.response(packet, transaction: transaction) else { return }
-            stun[transaction] = nil; observed[mapped] = Date()
-            for key in peers.keys { await callMeMaybe(key) }
+            stun[transaction] = nil
+            let fresh = observed[mapped] == nil
+            observed[mapped] = Date()
+            // A new mapping is news to every peer; otherwise only a peer still
+            // looking for a route is invited again.
+            let now = Date()
+            for (key, peer) in peers where fresh || (active(peer, now: now) && !directVerified(peer, now: now)) {
+                peers[key]?.lastCall = .distantPast
+                scheduleInvitation(key)
+            }
         } else if Discovery.isPacket(packet) {
             await receiveDiscovery(packet, endpoint: endpoint, relaySource: nil)
         } else {
             let now = Date()
+            var delivered = 0
+            let carries = Self.carriesData(packet)
             for (key, peer) in peers {
                 guard let authenticated = peer.inbound[endpoint], now.timeIntervalSince(authenticated) < 120 else { continue }
+                if carries { peers[key]?.lastActivity = now }
                 // An endpoint can be shared by configured identities. The WireGuard
                 // authentication layer determines which peer owns the datagram.
-                continuation.yield(TransportPacket(source: key, payload: packet, viaRelay: false))
+                deliver(TransportPacket(source: key, payload: packet, viaRelay: false))
+                delivered += 1
             }
+            TransportDiagnostics.log("receive direct udp=\(udp?.port ?? 0) from=\(endpoint) bytes=\(packet.count) bindings=\(delivered)")
         }
     }
 
@@ -503,70 +1054,202 @@ public actor NetworkTransport {
             peer.inbound[oldest] = nil
         }
         peer.inbound[endpoint] = now
+        TransportDiagnostics.log("bind inbound udp=\(udp?.port ?? 0) endpoint=\(endpoint)")
         peers[key] = peer
     }
 
     private func receiveDiscovery(_ packet: Data, endpoint: DiscoveryEndpoint?, relaySource: Data?) async {
         guard let source = Discovery.sourceKey(packet),
               let match = peers.first(where: { $0.value.discoKey == source }),
-              relaySource == nil || relaySource == match.key,
-              let sender = try? Discovery.open(packet, privateKey: discoPrivateKey) else { return }
+              relaySource == nil || relaySource == match.key else { return }
         let key = match.key
+        let generation = networkGeneration, peerGeneration = match.value.generation
+        let secret = discoPrivateKey, keys = discoKeys
+        // Portable NaCl can be costly with many interface candidates. Keep that
+        // work off the routing actor so relay/app sends can proceed concurrently.
+        let sender = try? await Task.detached(priority: .utility) {
+            try keys.open(packet, privateKey: secret)
+        }.value
+        if sender == nil { TransportDiagnostics.log("disco open rejected endpoint=\(endpoint?.description ?? "relay")") }
+        guard let sender, !closed, !Task.isCancelled, networkGeneration == generation else { return }
+        // A relay reset marker handled while this was opened retires our probes and what answers
+        // them, not the peer's invitation: that lists where the peer is now.
+        if case .callMeMaybe = sender.message {} else if peers[key]?.generation != peerGeneration { return }
         switch sender.message {
         case let .ping(transaction, claimedKey):
-            guard claimedKey == nil || claimedKey == key else { return }
+            guard peers[key]?.directAllowed == true, claimedKey == nil || claimedKey == key else { return }
             if let endpoint, let udp {
+                let newEndpoint = peers[key]?.endpoints.contains(endpoint) == false
                 bindInbound(endpoint, to: key)
                 if peers[key]?.endpoints.count ?? 0 < 128 { peers[key]?.endpoints.insert(endpoint) }
-                if let response = try? Discovery.seal(.pong(transaction: transaction, observed: endpoint), to: sender.source, privateKey: discoPrivateKey) {
+                if let response = try? await sealDiscovery(.pong(transaction: transaction, observed: endpoint), to: sender.source) {
+                    guard !closed, !Task.isCancelled, networkGeneration == generation,
+                          peers[key]?.generation == peerGeneration else { return }
                     try? await udp.send(response, to: endpoint)
                 }
-                if Date().timeIntervalSince(peers[key]?.lastProbe ?? .distantPast) >= 1 { await probe(key) }
+                if newEndpoint { scheduleProbe(key, force: true) }
             }
         case let .pong(transaction, mapped):
-            guard let pending = probes.removeValue(forKey: transaction), pending.peer == key,
-                  pending.endpoint == endpoint, Date().timeIntervalSince(pending.sent) < 10,
-                  let endpoint else { return }
+            guard let pending = probes.removeValue(forKey: transaction) else {
+                TransportDiagnostics.log("pong unmatched udp=\(udp?.port ?? 0) from=\(endpoint?.description ?? "relay")")
+                return
+            }
+            guard pending.peer == key,
+                  pending.generation == peers[key]?.generation,
+                  Date().timeIntervalSince(pending.sent) < 10,
+                  let endpoint else {
+                TransportDiagnostics.log("pong stale/mismatch udp=\(udp?.port ?? 0) expected=\(pending.endpoint) actual=\(endpoint?.description ?? "relay") age=\(Date().timeIntervalSince(pending.sent))")
+                return
+            }
+            guard pending.endpoint == endpoint else {
+                // A bound-any peer can reply from another local address. That
+                // address is only a candidate: issue a new challenge to it.
+                if endpoint.port != 0, peers[key]?.endpoints.contains(endpoint) == false,
+                   peers[key]?.endpoints.count ?? 128 < 128 {
+                    peers[key]?.endpoints.insert(endpoint)
+                    scheduleProbe(key, force: true)
+                }
+                TransportDiagnostics.log("pong alternate source challenged expected=\(pending.endpoint) actual=\(endpoint)")
+                return
+            }
             bindInbound(endpoint, to: key)
-            peers[key]?.direct = endpoint; peers[key]?.verified = Date()
+            // A late reply from an alternate interface must not churn a healthy
+            // selected route. Only its own Pong renews that route's lifetime.
+            if let peer = peers[key], peer.direct == nil || peer.direct == endpoint ||
+                Date().timeIntervalSince(peer.verified) >= 30 ||
+                (peer.invitedEndpoints.contains(endpoint) && peer.direct.map { !peer.invitedEndpoints.contains($0) } == true) {
+                TransportDiagnostics.log("select direct udp=\(udp?.port ?? 0) old=\(peer.direct?.description ?? "relay") new=\(endpoint)")
+                peers[key]?.direct = endpoint; peers[key]?.verified = Date()
+                startupTrace?.record("directVerified")
+            }
             observed[mapped] = Date()
         case let .callMeMaybe(endpoints):
             // Only the relay's authenticated source can authorize endpoint invitations.
             guard relaySource == key, endpoint == nil else { return }
+            startupTrace?.record("authenticatedInvitationReceived", detail: String(endpoints.count))
+            let invited = Set(endpoints.prefix(128).filter { $0.port != 0 })
+            let previous = peers[key]?.invitedEndpoints ?? []
+            let changed = !invited.isEmpty && previous != invited
+            if !invited.isEmpty {
+                let withdrawn = previous.subtracting(invited)
+                if !withdrawn.isEmpty {
+                    // Also retire challenges while already on relay or after a
+                    // new route won. Detached sealing must not publish an old
+                    // endpoint's nonce after this authenticated withdrawal.
+                    invalidateProbes(to: key)
+                    peers[key]?.endpoints.subtract(withdrawn)
+                    peers[key]?.lastProbe = .distantPast
+                }
+                if let selected = peers[key]?.direct, withdrawn.contains(selected) {
+                    // The peer explicitly replaced an advertised route. Keep
+                    // encrypted traffic on DERP while validating its new route.
+                    // A fresh challenge may still prove the old route usable.
+                    invalidateDirectPath(to: key)
+                    var candidates = invited
+                    if candidates.count < 128 { candidates.insert(selected) }
+                    peers[key]?.endpoints = candidates
+                    peers[key]?.lastProbe = .distantPast
+                    TransportDiagnostics.log("remote route replaced; fallback relay old=\(selected)")
+                }
+                peers[key]?.invitedEndpoints = invited
+                if !previous.isEmpty, Set(previous.map(\.port)).isDisjoint(with: invited.map(\.port)) {
+                    TransportDiagnostics.log("remote ports replaced; peer restarted")
+                    restartedPeer.yield(key)
+                }
+            }
+            TransportDiagnostics.log("invite udp=\(udp?.port ?? 0) endpoints=\(endpoints.map(\.description))")
             for address in endpoints.prefix(128) where address.port != 0 {
                 if peers[key]?.endpoints.count ?? 0 < 128 { peers[key]?.endpoints.insert(address) }
             }
             // The invitation proves the peer is now ready; an earlier UDP probe
             // may have arrived before it registered our discovery key.
-            if Date().timeIntervalSince(peers[key]?.lastInvitation ?? .distantPast) >= 1 {
+            if changed || Date().timeIntervalSince(peers[key]?.lastInvitation ?? .distantPast) >= 1 {
                 peers[key]?.lastInvitation = Date()
-                await probe(key)
+                scheduleProbe(key, force: true)
             }
         }
     }
 
-    private func probe(_ key: Data) async {
-        guard let peer = peers[key], let udp, let nodePublic = try? NaClBox.publicKey(for: privateKey) else { return }
+    private func scheduleProbe(_ key: Data, force: Bool = false, only: DiscoveryEndpoint? = nil) {
+        guard !closed, started, udp != nil, let peer = peers[key], peer.directAllowed else { return }
+        if probeTasks[key] != nil {
+            if force { pendingProbes.insert(key) }
+            return
+        }
+        let delay = max(0, 1 - Date().timeIntervalSince(peer.lastProbe))
+        guard force || delay == 0 else { return }
+        probeTasks[key] = Task { [weak self] in
+            if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+            guard !Task.isCancelled else { return }
+            await self?.probe(key, only: only)
+            await self?.finishProbe(key, generation: peer.generation)
+        }
+    }
+
+    private func finishProbe(_ key: Data, generation: UUID) {
+        if peers[key]?.generation == generation {
+            probeTasks[key] = nil
+            if pendingProbes.remove(key) != nil { scheduleProbe(key, force: true) }
+        }
+    }
+
+    private func scheduleInvitation(_ key: Data) {
+        guard !closed, started, let peer = peers[key], peer.directAllowed, invitationTasks[key] == nil else { return }
+        invitationTasks[key] = Task { [weak self] in
+            await self?.callMeMaybe(key)
+            await self?.finishInvitation(key, generation: peer.generation)
+        }
+    }
+
+    private func finishInvitation(_ key: Data, generation: UUID) {
+        if peers[key]?.generation == generation {
+            invitationTasks[key] = nil
+            if peers[key]?.lastCall == .distantPast { scheduleInvitation(key) }
+        }
+    }
+
+    /// Pings `only` when renewing the route in use, else every candidate.
+    private func probe(_ key: Data, only: DiscoveryEndpoint? = nil) async {
+        guard let peer = peers[key], !peer.endpoints.isEmpty, let udp,
+              let nodePublic = nodePublicKey else { return }
         peers[key]?.lastProbe = Date()
-        for endpoint in peer.endpoints.prefix(128) {
-            guard !closed, peers[key]?.generation == peer.generation else { return }
+        let targets = only.map { [$0] } ?? Array(peer.endpoints.prefix(128))
+        startupTrace?.record("directProbeStarted", detail: String(targets.count))
+        for endpoint in targets {
+            guard !closed, !Task.isCancelled, peers[key]?.generation == peer.generation else { return }
             let transaction = NaClBox.random(12)
-            guard let packet = try? Discovery.seal(.ping(transaction: transaction, nodeKey: nodePublic), to: peer.discoKey, privateKey: discoPrivateKey) else { continue }
-            probes[transaction] = Probe(peer: key, endpoint: endpoint, sent: Date())
-            try? await udp.send(packet, to: endpoint)
+            guard let packet = try? await sealDiscovery(.ping(transaction: transaction, nodeKey: nodePublic), to: peer.discoKey) else { continue }
+            guard !closed, !Task.isCancelled, peers[key]?.generation == peer.generation else { return }
+            probes[transaction] = Probe(peer: key, endpoint: endpoint, sent: Date(), generation: peer.generation)
+            do { try await udp.send(packet, to: endpoint) } catch { socketFailed(error, on: udp); if error is UDPSocketFailure { return } }
         }
     }
 
     private func callMeMaybe(_ key: Data) async {
-        guard let peer = peers[key], Date().timeIntervalSince(peer.lastCall) >= 1 else { return }
+        guard !closed, !Task.isCancelled, let peer = peers[key], Date().timeIntervalSince(peer.lastCall) >= 1 else { return }
         peers[key]?.lastCall = Date()
         let endpoints = localEndpoints().prefix(128).compactMap { try? DiscoveryEndpoint($0) }
-        guard let packet = try? Discovery.seal(.callMeMaybe(endpoints), to: peer.discoKey, privateKey: discoPrivateKey) else { return }
+        guard let packet = try? await sealDiscovery(.callMeMaybe(endpoints), to: peer.discoKey),
+              !closed, !Task.isCancelled, peers[key]?.generation == peer.generation else { return }
         try? await relay.send(to: key, packet: packet)
     }
 
-    private func maintain() async {
-        guard !closed else { return }
+    private func sealDiscovery(_ message: DiscoveryMessage, to key: Data) async throws -> Data {
+        let secret = discoPrivateKey, keys = discoKeys
+        return try await Task.detached(priority: .utility) {
+            try keys.seal(message, to: key, privateKey: secret)
+        }.value
+    }
+
+    /// Housekeeping, and route discovery only for peers moving data without a
+    /// verified direct route. Returns how long to sleep: 5 s while any peer
+    /// is active, else until the next shared 30 s mark, so that idle clients
+    /// in one process wake together.
+    private func maintain() async -> TimeInterval {
+        let delay = maintenanceDelay()
+        guard !closed, !Task.isCancelled else { return delay }
+        if udp == nil { scheduleDiscovery() }
+        let generation = networkGeneration
         let now = Date()
         probes = probes.filter { now.timeIntervalSince($0.value.sent) < 10 }
         stun = stun.filter { now.timeIntervalSince($0.value.sent) < 10 }
@@ -576,17 +1259,26 @@ public actor NetworkTransport {
             peer.inbound = peer.inbound.filter { now.timeIntervalSince($0.value) < 120 }
             peers[key] = peer
         }
-        if now.timeIntervalSince(lastSTUN) >= 30, let udp {
+        let seeking = peers.values.contains { active($0, now: now) && !directVerified($0, now: now) && $0.directAllowed }
+        if seeking, now.timeIntervalSince(lastSTUN) >= 30, let udp {
             lastSTUN = now
             for endpoint in stunServers {
+                guard !closed, !Task.isCancelled, networkGeneration == generation else { return delay }
                 let transaction = NaClBox.random(12)
                 stun[transaction] = (endpoint, now)
                 if let packet = try? STUN.request(transaction: transaction) { try? await udp.send(packet, to: endpoint) }
             }
         }
-        for (key, peer) in peers {
-            if now.timeIntervalSince(peer.lastProbe) >= 10 { await probe(key) }
-            if now.timeIntervalSince(peer.lastCall) >= 25 { await callMeMaybe(key) }
+        for (key, peer) in peers where active(peer, now: now) && !directVerified(peer, now: now) {
+            if now.timeIntervalSince(peer.lastProbe) >= 10 { scheduleProbe(key) }
+            if now.timeIntervalSince(peer.lastCall) >= 25 { scheduleInvitation(key) }
         }
+        return delay
+    }
+
+    private func maintenanceDelay() -> TimeInterval {
+        let now = Date()
+        if peers.values.contains(where: { active($0, now: now) }) { return 5 }
+        return IdleGrid.untilNextMark()
     }
 }

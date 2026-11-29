@@ -36,12 +36,15 @@ enum DERPFrame {
 /// Owns a single TCP connection. Each send is one complete HTTP request or DERP frame.
 private final class DERPStream: @unchecked Sendable {
     let connection: NWConnection
+    private let verifiesTLS: Bool
+    private let fastStartCapture = FastStartKeyCapture()
     private let queue = DispatchQueue(label: "tailcat.derp")
     private let lock = NSLock()
     private var readyContinuation: CheckedContinuation<Void, Error>?
     private var timeoutWork: DispatchWorkItem?
 
-    init(node: DERPNode) throws {
+    init(node: DERPNode, fastStart: Bool) throws {
+        verifiesTLS = !node.insecureForTests
         let port = node.derpPort > 0 ? node.derpPort : 443
         guard let nwPort = NWEndpoint.Port(rawValue: UInt16(exactly: port) ?? 0), nwPort.rawValue != 0,
               !node.hostName.contains("\r"), !node.hostName.contains("\n") else { throw TransportError.invalidEndpoint }
@@ -49,19 +52,33 @@ private final class DERPStream: @unchecked Sendable {
         node.hostName.withCString { sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, $0) }
         if node.insecureForTests {
             sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, _, complete in complete(true) }, .global(qos: .utility))
-        } else if !node.certName.isEmpty, node.certName != node.hostName {
-            let expectedName = node.certName
-            sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
+        } else if fastStart || (!node.certName.isEmpty && node.certName != node.hostName) {
+            let expectedName = node.certName.isEmpty ? node.hostName : node.certName
+            let capture = fastStart ? fastStartCapture : nil
+            if fastStart {
+                // A resumed session sends no certificates, so it could never
+                // carry the key; a full handshake always does.
+                sec_protocol_options_set_tls_resumption_enabled(tls.securityProtocolOptions, false)
+            }
+            sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { metadata, trust, complete in
                 let certificateTrust = sec_trust_copy_ref(trust).takeRetainedValue()
                 let policy = SecPolicyCreateSSL(true, expectedName as CFString)
-                guard SecTrustSetPolicies(certificateTrust, policy) == errSecSuccess else { complete(false); return }
-                complete(SecTrustEvaluateWithError(certificateTrust, nil))
+                guard SecTrustSetPolicies(certificateTrust, policy) == errSecSuccess,
+                      SecTrustEvaluateWithError(certificateTrust, nil) else { complete(false); return }
+                // The handshake is paused until complete(), so this is the one
+                // point where the peer chain cannot change underneath the read.
+                capture?.store(DERPStream.peerFastStartKey(metadata))
+                complete(true)
             }, .global(qos: .utility))
         }
         let host = !node.ipv4.isEmpty && node.ipv4 != "none" ? node.ipv4 :
             (!node.ipv6.isEmpty && node.ipv6 != "none" ? node.ipv6 : node.hostName)
+        // DERP frames are small and latency-bound; Nagle plus delayed ACK holds
+        // them back by a round trip.
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
         connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort,
-                                  using: NWParameters(tls: tls, tcp: NWProtocolTCP.Options()))
+                                  using: NWParameters(tls: tls, tcp: tcp))
     }
 
     func start() async throws {
@@ -105,6 +122,40 @@ private final class DERPStream: @unchecked Sendable {
         }
     }
     func close() { connection.cancel() }
+
+    /// The key from the actual peer certificates of this verified TLS 1.3
+    /// handshake, not a reconstructed trust chain or a key remembered from
+    /// another client. Nil selects the ordinary DERP handshake.
+    func fastStartServerKey() -> Data? {
+        guard verifiesTLS, let key = fastStartCapture.key,
+              let metadata = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata,
+              sec_protocol_metadata_get_negotiated_tls_protocol_version(metadata.securityProtocolMetadata) == .TLSv13 else { return nil }
+        return key
+    }
+
+    /// Only valid inside the verify block. After the handshake completes the
+    /// TLS stack keeps updating this metadata on its own queue, and walking the
+    /// peer chain then can race with it (an XPC API-misuse trap).
+    private static func peerFastStartKey(_ metadata: sec_protocol_metadata_t) -> Data? {
+        var certificates = [(commonName: String, serialNumber: Data)]()
+        _ = sec_protocol_metadata_access_peer_certificate_chain(metadata) { value in
+            let certificate = sec_certificate_copy_ref(value).takeRetainedValue()
+            var name: CFString?
+            guard SecCertificateCopyCommonName(certificate, &name) == errSecSuccess,
+                  let commonName = name as String?,
+                  let serial = SecCertificateCopySerialNumberData(certificate, nil) as Data? else { return }
+            certificates.append((commonName, serial))
+        }
+        return DERPHandshake.fastStartKey(peerCertificates: certificates)
+    }
+}
+
+/// The verify block runs on a TLS queue; the transport reads after `.ready`.
+private final class FastStartKeyCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Data?
+    var key: Data? { lock.lock(); defer { lock.unlock() }; return value }
+    func store(_ key: Data?) { lock.lock(); value = key; lock.unlock() }
 }
 #else
 /// Loopback-only plaintext backend for protocol integration tests on Linux.
@@ -114,7 +165,7 @@ private final class DERPStream: @unchecked Sendable {
     private let remote: Data
     private let writeQueue = DispatchQueue(label: "tailcat.derp.test.write")
     private let readQueue = DispatchQueue(label: "tailcat.derp.test.read")
-    init(node: DERPNode) throws {
+    init(node: DERPNode, fastStart: Bool) throws {
         let host = node.ipv4.isEmpty ? node.hostName : node.ipv4
         guard node.insecureForTests, ["127.0.0.1", "::1", "localhost"].contains(host) else {
             throw TransportError.connectionFailed("Production DERP TLS requires Network.framework on an Apple platform")
@@ -142,6 +193,8 @@ private final class DERPStream: @unchecked Sendable {
             writeQueue.async { [self] in
                 var timeout = timeval(tv_sec: 15, tv_usec: 0)
                 _ = setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+                var noDelay: Int32 = 1
+                _ = setsockopt(descriptor, Int32(IPPROTO_TCP), TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
                 let flags = fcntl(descriptor, F_GETFL)
                 guard flags >= 0, fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0 else {
                     continuation.resume(throwing: TransportError.connectionFailed("TCP configure: \(errno)")); return
@@ -198,13 +251,31 @@ private final class DERPStream: @unchecked Sendable {
         }
     }
     func close() { _ = shutdown(descriptor, Int32(SHUT_RDWR)) }
+    func fastStartServerKey() -> Data? { nil }
 }
 #endif
 
 /// Authenticated DERP client with bounded frames, keepalives and automatic reconnect.
 public actor DERPTransport {
     public nonisolated let packets: AsyncThrowingStream<DERPPacket, Error>
+    nonisolated let receiveGauge = QueueGauge("relay")
     private let continuation: AsyncThrowingStream<DERPPacket, Error>.Continuation
+    /// Received packets wait here, and in `NetworkTransport.packets`, while the
+    /// engine decrypts the ones before them. A burst is at most what the peer
+    /// may have in flight: a full 1 MiB receive window is 860 segments.
+    static let receiveCapacity = 1024
+    /// Packets dropped because the reader fell `receiveCapacity` behind.
+    public private(set) var receiveDrops = 0
+    /// Each time the connection is up again after one failed or was found
+    /// silent by a check; not on the first connect. What went out the old
+    /// connection meanwhile was lost, and is owed again.
+    public nonisolated let recoveries: AsyncStream<Void>
+    private let recovered: AsyncStream<Void>.Continuation
+    private var recovering = false
+    /// The relay's round trip, smoothed (RFC 6298's 1/8): from each
+    /// connection's upgrade to its greeting, and from our pings to their pongs.
+    private var smoothedRTT: TimeInterval?
+    private var pings = [Data: TimeInterval]()
     private let nodes: [DERPNode]
     private var nodeIndex = 0
     private let privateKey: Data
@@ -213,6 +284,7 @@ public actor DERPTransport {
     private var reader: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
     private var reconnect: Task<Void, Never>?
+    private var checking: Task<Void, Never>?
     private var reconnectGeneration = UUID()
     private var generation = UUID()
     private var lastReceived = Date()
@@ -220,6 +292,8 @@ public actor DERPTransport {
     private var tokenRate: Double = 0
     private var tokenBurst: Double = 0
     private var tokenDate = ProcessInfo.processInfo.systemUptime
+    private var paceTokens = 0.0
+    private var paceDate = ProcessInfo.processInfo.systemUptime
     private var pendingSends = 0
     private var rateWaiters = [UUID: Task<Void, Error>]()
     private var stream: DERPStream?
@@ -230,10 +304,30 @@ public actor DERPTransport {
     }
 
     public init(nodes: [DERPNode], privateKey: Data) {
+        self.init(nodes: nodes, privateKey: privateKey, startupTrace: nil)
+    }
+
+    private let startupTrace: StartupTrace?
+    private var fastStartAllowed = true
+    #if DEBUG
+    private var testFastStartKey: Data?
+    /// Only protocol fixtures may substitute TLS metadata, and only on explicit
+    /// insecure loopback nodes. This hook is absent from release builds.
+    func useFastStartKeyForTesting(_ key: Data) throws {
+        guard key.count == 32, connecting == nil, stream == nil, !closed,
+              nodes.allSatisfy({ $0.insecureForTests && ["127.0.0.1", "::1", "localhost"].contains($0.ipv4.isEmpty ? $0.hostName : $0.ipv4) }) else {
+            throw TransportError.invalidEndpoint
+        }
+        testFastStartKey = key
+    }
+    #endif
+    init(nodes: [DERPNode], privateKey: Data, startupTrace: StartupTrace?) {
+        self.startupTrace = startupTrace
         self.nodes = nodes.filter { !$0.stunOnly }; self.privateKey = privateKey
         var output: AsyncThrowingStream<DERPPacket, Error>.Continuation!
-        packets = AsyncThrowingStream(bufferingPolicy: .bufferingNewest(256)) { output = $0 }
+        packets = AsyncThrowingStream(bufferingPolicy: .bufferingNewest(Self.receiveCapacity)) { output = $0 }
         continuation = output
+        (recoveries, recovered) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
     }
 
     public func connect() async throws {
@@ -278,8 +372,14 @@ public actor DERPTransport {
                 guard let stream else { throw TransportError.closed }
                 let id = generation
                 try await rateLimit(packet.count + 37)
+                try await pace(packet.count + 37)
                 guard generation == id, !closed else { throw TransportError.closed }
-                do { try await stream.send(DERPFrame.encode(type: 4, payload: key + packet)) }
+                do {
+                    TransportDiagnostics.log("DERP write begin generation=\(id) bytes=\(packet.count)")
+                    try await stream.send(DERPFrame.encode(type: 4, payload: key + packet))
+                    TransportDiagnostics.log("DERP write complete generation=\(id) current=\(generation)")
+                    guard generation == id, !closed else { throw TransportError.closed }
+                }
                 catch { failed(id: id); throw error }
                 return
             } catch {
@@ -294,10 +394,73 @@ public actor DERPTransport {
     public func close() {
         guard !closed else { return }
         closed = true; generation = UUID()
-        connecting?.task.cancel(); reconnect?.cancel(); reader?.cancel(); watchdog?.cancel()
+        connecting?.task.cancel(); reconnect?.cancel(); reader?.cancel(); watchdog?.cancel(); checking?.cancel()
         for waiter in rateWaiters.values { waiter.cancel() }
         stream?.close(); stream = nil
         continuation.finish()
+        recovered.finish()
+    }
+
+    /// A network change doesn't mean this connection broke: it is checked.
+    public func notifyNetworkChanged() { check() }
+
+    /// Ping now; the connection is replaced only if nothing comes back in
+    /// time: three of its round trips, at least a second, or before one is
+    /// measured `deadline` seconds, at most 1.5. Anything heard counts, so a
+    /// busy connection whose pong queues behind its traffic stays. A
+    /// reconnect waiting out its backoff tries now.
+    public func check(within deadline: TimeInterval = 2) {
+        guard !closed, connecting == nil else { return }
+        guard let stream else {
+            if reconnect != nil { failed(id: generation, reconnectDelay: 0) }
+            return
+        }
+        let id = generation, since = Date()
+        let deadline = smoothedRTT.map { max(1, 3 * $0) } ?? min(deadline, 1.5)
+        let ping = NaClBox.random(8)
+        pinged(ping)
+        Task { try? await stream.send(DERPFrame.encode(type: 0x12, payload: ping)) }
+        checking?.cancel()
+        checking = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(deadline * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.checked(id: id, since: since)
+        }
+    }
+
+    private func pinged(_ payload: Data) {
+        if pings.count >= 8 { pings.removeAll() }
+        pings[payload] = ProcessInfo.processInfo.systemUptime
+    }
+
+    private func sampleRTT(_ sample: TimeInterval) {
+        smoothedRTT = smoothedRTT.map { 0.875 * $0 + 0.125 * sample } ?? sample
+    }
+
+    private func checked(id: UUID, since: Date) {
+        guard generation == id, !closed, lastReceived < since else { return }
+        TransportDiagnostics.log("DERP silent through a check generation=\(id)")
+        failed(id: id, reconnectDelay: 0)
+    }
+
+    /// Restart the relay connection without terminating its packet stream.
+    public func reconnectNow() {
+        guard !closed else { return }
+        TransportDiagnostics.log("DERP reset generation=\(generation)")
+        connecting?.task.cancel()
+        failed(id: generation, reconnectDelay: 0)
+    }
+
+    /// Spaces bursts to 100 Mbit/s after four full packets. The relay queues 32
+    /// packets per destination and drops the oldest past that, so a TCP flight
+    /// written all at once loses its head; without SACK, each loss costs an RTT.
+    private func pace(_ size: Int) async throws {
+        let rate = 12_500_000.0, burst = 5600.0
+        let now = ProcessInfo.processInfo.systemUptime
+        paceTokens = min(burst, paceTokens + max(0, now - paceDate) * rate)
+        paceDate = now
+        paceTokens -= Double(size)
+        if paceTokens < 0 { try await Task.sleep(nanoseconds: UInt64(-paceTokens / rate * 1_000_000_000)) }
     }
 
     private func rateLimit(_ size: Int) async throws {
@@ -332,10 +495,27 @@ public actor DERPTransport {
         throw lastError
     }
 
+    private struct FastStartFailure: Error { let underlying: Error }
+
     private func establish(node: DERPNode) async throws {
+        do { try await establish(node: node, allowFastStart: fastStartAllowed) }
+        catch is FastStartFailure {
+            try Task.checkCancellation()
+            guard !closed else { throw TransportError.closed }
+            fastStartAllowed = false
+            // A stale/misconfigured capability or an old HTTP intermediary must
+            // not prevent a normal authenticated connection. Retry once, using
+            // another socket and a fresh ClientInfo nonce.
+            startupTrace?.record("derpFastStartFallback")
+            try await establish(node: node, allowFastStart: false)
+        }
+    }
+
+    private func establish(node: DERPNode, allowFastStart: Bool) async throws {
         guard privateKey.count == 32 else { throw TransportError.invalidKey }
-        let connection = try DERPStream(node: node)
+        let connection = try DERPStream(node: node, fastStart: allowFastStart)
         let id = UUID(); generation = id
+        startupTrace?.record("relayConnectionCreated", detail: id.uuidString)
         stream = connection; incoming = Data()
         // A separate timer closes stalled TLS, HTTP and DERP authentication reads.
         let timeout = Task {
@@ -343,49 +523,68 @@ public actor DERPTransport {
             if !Task.isCancelled { connection.close() }
         }
         defer { timeout.cancel() }
+        var attemptedFastStart = false
         do {
+            startupTrace?.record("tcpTLSStart")
             try await connection.start()
+            startupTrace?.record("tcpTLSReady")
             try Task.checkCancellation()
             let host = node.hostName
-            try await connection.send(Data("GET /derp HTTP/1.1\r\nHost: \(host)\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n".utf8))
-            var headerEnd: Range<Data.Index>?
-            while headerEnd == nil {
-                guard incoming.count < 16384 else { throw TransportError.oversizedPacket }
-                incoming.append(try await connection.receive())
-                headerEnd = incoming.range(of: Data([13,10,13,10]))
+            var fastStartKey = allowFastStart ? connection.fastStartServerKey() : nil
+            #if DEBUG
+            if allowFastStart, node.insecureForTests, let testFastStartKey { fastStartKey = testFastStartKey }
+            #endif
+            attemptedFastStart = fastStartKey != nil
+            var request = Data("GET /derp HTTP/1.1\r\nHost: \(host)\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\(attemptedFastStart ? "Derp-Fast-Start: 1\r\n" : "")\r\n".utf8)
+            if let fastStartKey {
+                startupTrace?.record("derpFastStartSelected")
+                request.append(try DERPHandshake.clientInfo(privateKey: privateKey, serverKey: fastStartKey))
             }
-            guard let end = headerEnd,
-                  end.upperBound <= 16384,
-                  let text = String(data: incoming[..<end.lowerBound], encoding: .utf8) else { throw TransportError.malformedPacket }
-            let lines = text.components(separatedBy: "\r\n")
-            guard let status = lines.first, status.hasPrefix("HTTP/1.1 101 ") || status == "HTTP/1.1 101" else {
-                throw TransportError.connectionFailed("DERP HTTP upgrade rejected")
+            let asked = ProcessInfo.processInfo.systemUptime
+            try await connection.send(request)
+            startupTrace?.record("httpUpgradeWritten")
+            if attemptedFastStart { startupTrace?.record("clientInfoWritten") }
+            if !attemptedFastStart {
+                var headerEnd: Range<Data.Index>?
+                while headerEnd == nil {
+                    guard incoming.count < 16384 else { throw TransportError.oversizedPacket }
+                    incoming.append(try await connection.receive())
+                    headerEnd = incoming.range(of: Data([13,10,13,10]))
+                }
+                guard let end = headerEnd,
+                      end.upperBound <= 16384,
+                      let text = String(data: incoming[..<end.lowerBound], encoding: .utf8) else { throw TransportError.malformedPacket }
+                let lines = text.components(separatedBy: "\r\n")
+                guard let status = lines.first, status.hasPrefix("HTTP/1.1 101 ") || status == "HTTP/1.1 101" else {
+                    throw TransportError.connectionFailed("DERP HTTP upgrade rejected")
+                }
+                var headers = [String: String]()
+                for line in lines.dropFirst() {
+                    guard let colon = line.firstIndex(of: ":") else { throw TransportError.malformedPacket }
+                    headers[String(line[..<colon]).lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces).lowercased()
+                }
+                guard headers["upgrade"] == "derp",
+                      headers["connection"]?.split(separator: ",").contains(where: { $0.trimmingCharacters(in: .whitespaces) == "upgrade" }) == true else {
+                    throw TransportError.malformedPacket
+                }
+                incoming = Data(incoming[end.upperBound...])
             }
-            var headers = [String: String]()
-            for line in lines.dropFirst() {
-                guard let colon = line.firstIndex(of: ":") else { throw TransportError.malformedPacket }
-                headers[String(line[..<colon]).lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces).lowercased()
-            }
-            guard headers["upgrade"] == "derp",
-                  headers["connection"]?.split(separator: ",").contains(where: { $0.trimmingCharacters(in: .whitespaces) == "upgrade" }) == true else {
-                throw TransportError.malformedPacket
-            }
-            incoming = Data(incoming[end.upperBound...])
             let greeting = try await readFrame(connection)
-            guard greeting.type == 1, greeting.payload.count >= 40, greeting.payload.count <= 1024,
-                  greeting.payload.prefix(8) == Data("DERP🔑".utf8) else { throw TransportError.malformedPacket }
-            let serverKey = Data(greeting.payload.dropFirst(8).prefix(32))
-            let nonce = NaClBox.random(24)
-            let info = Data("{\"version\":2,\"CanAckPings\":true}".utf8)
-            let auth = try NaClBox.publicKey(for: privateKey) + nonce +
-                NaClBox.seal(info, nonce: nonce, publicKey: serverKey, privateKey: privateKey)
-            try await connection.send(DERPFrame.encode(type: 2, payload: auth))
+            guard greeting.type == 1 else { throw TransportError.malformedPacket }
+            sampleRTT(ProcessInfo.processInfo.systemUptime - asked)
+            let serverKey = try DERPHandshake.serverKey(greeting: greeting.payload, expected: fastStartKey)
+            startupTrace?.record("httpUpgradeAndGreetingReceived")
+            if !attemptedFastStart {
+                try await connection.send(DERPHandshake.clientInfo(privateKey: privateKey, serverKey: serverKey))
+                startupTrace?.record("clientInfoWritten")
+            }
             let serverInfo = try await readFrame(connection)
             guard serverInfo.type == 3, serverInfo.payload.count >= 40 else { throw TransportError.malformedPacket }
             let json = try NaClBox.open(Data(serverInfo.payload.dropFirst(24)), nonce: Data(serverInfo.payload.prefix(24)),
                                        publicKey: serverKey, privateKey: privateKey)
             guard let info = try JSONSerialization.jsonObject(with: json) as? [String: Any],
                   let version = info["version"] as? Int, version >= 2 else { throw TransportError.malformedPacket }
+            startupTrace?.record("serverInfoVerified")
             tokenRate = Double(max(0, (info["TokenBucketBytesPerSecond"] as? Int) ?? 0))
             tokenBurst = Double(max(0, (info["TokenBucketBytesBurst"] as? Int) ?? 0))
             tokens = tokenBurst; tokenDate = ProcessInfo.processInfo.systemUptime; lastReceived = Date()
@@ -394,9 +593,12 @@ public actor DERPTransport {
             try await connection.send(DERPFrame.encode(type: 7, payload: Data([1])))
             reader = Task { await receiveLoop(connection, id: id) }
             watchdog = Task { await keepaliveLoop(connection, id: id) }
+            if recovering { recovering = false; recovered.yield() }
         } catch {
             connection.close()
+            let canRetry = attemptedFastStart && generation == id && !closed && !Task.isCancelled
             if generation == id { stream = nil; incoming = Data() }
+            if canRetry { throw FastStartFailure(underlying: error) }
             throw error
         }
     }
@@ -425,7 +627,10 @@ public actor DERPTransport {
                 switch frame.type {
                 case 5:
                     guard frame.payload.count >= 32, frame.payload.count <= 65568 else { throw TransportError.malformedPacket }
-                    continuation.yield(DERPPacket(source: Data(frame.payload.prefix(32)), payload: Data(frame.payload.dropFirst(32))))
+                    receiveGauge.arrived()
+                    if case .dropped = continuation.yield(DERPPacket(source: Data(frame.payload.prefix(32)), payload: Data(frame.payload.dropFirst(32)))) {
+                        receiveDrops += 1; receiveGauge.overflowed()
+                    }
                 case 6:
                     guard frame.payload.isEmpty else { throw TransportError.malformedPacket }
                 case 0x12:
@@ -433,6 +638,7 @@ public actor DERPTransport {
                     try await connection.send(DERPFrame.encode(type: 0x13, payload: frame.payload))
                 case 0x13:
                     guard frame.payload.count == 8 else { throw TransportError.malformedPacket }
+                    if let sent = pings.removeValue(forKey: frame.payload) { sampleRTT(ProcessInfo.processInfo.systemUptime - sent) }
                 case 8:
                     guard frame.payload.count >= 32 else { throw TransportError.malformedPacket }
                 case 0x15:
@@ -447,17 +653,33 @@ public actor DERPTransport {
 
     private func keepaliveLoop(_ connection: DERPStream, id: UUID) async {
         do {
+            // The server's own keepalive (type 6) comes every 60 s. A ping goes
+            // only when that has gone missing, at the shared idle marks.
             while !Task.isCancelled, !closed, generation == id {
-                try await Task.sleep(nanoseconds: 30_000_000_000)
+                let planned = IdleGrid.untilNextMark(), slept = Date()
+                try await Task.sleep(nanoseconds: UInt64(planned * 1_000_000_000))
                 guard generation == id, !closed else { return }
-                guard Date().timeIntervalSince(lastReceived) < 120 else { throw TransportError.timeout }
-                try await connection.send(DERPFrame.encode(type: 0x12, payload: NaClBox.random(8)))
+                let away = Date().timeIntervalSince(slept) - planned
+                if away > 5 {
+                    // Suspended: the time away is no one's silence; a check decides.
+                    lastReceived = min(lastReceived.addingTimeInterval(away), Date().addingTimeInterval(-0.001))
+                    check(); continue
+                }
+                let silent = Date().timeIntervalSince(lastReceived)
+                guard silent < 120 else { throw TransportError.timeout }
+                if silent >= 70 {
+                    let ping = NaClBox.random(8)
+                    pinged(ping)
+                    try await connection.send(DERPFrame.encode(type: 0x12, payload: ping))
+                }
             }
         } catch { if !Task.isCancelled { failed(id: id) } }
     }
 
     private func failed(id: UUID, reconnectDelay: Double = 0.25) {
         guard generation == id, !closed else { return }
+        recovering = true
+        pings.removeAll()
         generation = UUID(); stream?.close(); stream = nil; incoming = Data()
         reader?.cancel(); watchdog?.cancel()
         for waiter in rateWaiters.values { waiter.cancel() }
